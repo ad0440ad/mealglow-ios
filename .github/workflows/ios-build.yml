@@ -1,0 +1,145 @@
+name: Build iOS MealGlow IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "iOS Bundle Identifier (e.g. com.yourname.mealglow)"
+        required: false
+        default: "com.mealglow.app"
+  push:
+    branches: [main, master]
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-build.yml"
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Prepare GoogleService-Info.plist & Secrets
+        env:
+          GOOGLE_SERVICE_INFO_PLIST_BASE64: ${{ secrets.GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
+          FIRESTORE_DATABASE_ID: ${{ secrets.FIRESTORE_DATABASE_ID }}
+          IPA_ZIP_PASSWORD: ${{ secrets.IPA_ZIP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          TARGET_PLIST="ios/MealGlow/GoogleService-Info.plist"
+
+          if [ -n "$GOOGLE_SERVICE_INFO_PLIST_BASE64" ]; then
+            if [ -z "$IPA_ZIP_PASSWORD" ]; then
+              echo "::error::偵測到已設定真實的 GOOGLE_SERVICE_INFO_PLIST_BASE64，為避免公開儲存庫洩漏設定，請先於 GitHub Secrets 新增 IPA_ZIP_PASSWORD（自訂解壓密碼）。"
+              exit 1
+            fi
+            echo "Decoding GoogleService-Info.plist from GitHub Secret..."
+            echo "$GOOGLE_SERVICE_INFO_PLIST_BASE64" | base64 --decode > "$TARGET_PLIST"
+            echo "HAS_REAL_PLIST=true" >> "$GITHUB_ENV"
+          else
+            echo "Warning: GOOGLE_SERVICE_INFO_PLIST_BASE64 not set. Using placeholder plist for CI dry-run."
+            echo "HAS_REAL_PLIST=false" >> "$GITHUB_ENV"
+            cat << 'EOF' > "$TARGET_PLIST"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>API_KEY</key>
+            <string>PLACEHOLDER_API_KEY</string>
+            <key>GCM_SENDER_ID</key>
+            <string>000000000000</string>
+            <key>PLIST_VERSION</key>
+            <string>1</string>
+            <key>BUNDLE_ID</key>
+            <string>com.mealglow.app</string>
+            <key>PROJECT_ID</key>
+            <string>placeholder-project-id</string>
+            <key>STORAGE_BUCKET</key>
+            <string>placeholder-project-id.firebasestorage.app</string>
+            <key>IS_ADS_ENABLED</key>
+            <false/>
+            <key>IS_ANALYTICS_ENABLED</key>
+            <false/>
+            <key>IS_APPINVITE_ENABLED</key>
+            <true/>
+            <key>IS_GCM_ENABLED</key>
+            <true/>
+            <key>IS_SIGNIN_ENABLED</key>
+            <true/>
+            <key>GOOGLE_APP_ID</key>
+            <string>1:000000000000:ios:0000000000000000000000</string>
+            <key>REVERSED_CLIENT_ID</key>
+            <string>com.googleusercontent.apps.PLACEHOLDER</string>
+          </dict>
+          </plist>
+          EOF
+          fi
+
+          # Auto-inject REVERSED_CLIENT_ID from GoogleService-Info.plist into ios/project.yml
+          REVERSED_ID=$(/usr/libexec/PlistBuddy -c "Print :REVERSED_CLIENT_ID" "$TARGET_PLIST" 2>/dev/null || echo "")
+          if [ -n "$REVERSED_ID" ]; then
+            sed -i '' "s|com.googleusercontent.apps.PLACEHOLDER|${REVERSED_ID}|g" ios/project.yml
+          fi
+
+          # Auto-inject named Firestore database ID from Secret if provided
+          if [ -n "$FIRESTORE_DATABASE_ID" ]; then
+            sed -i '' "s|PLACEHOLDER_FIRESTORE_DB_ID|${FIRESTORE_DATABASE_ID}|g" ios/project.yml
+          fi
+
+      - name: Update Bundle ID if provided
+        if: ${{ github.event.inputs.bundle_id != '' }}
+        run: |
+          sed -i '' "s/com.mealglow.app/${{ github.event.inputs.bundle_id }}/g" ios/project.yml
+
+      - name: Generate Xcode project with XcodeGen
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned iOS Release .app
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project MealGlow.xcodeproj \
+            -scheme MealGlow \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA (Encrypted ZIP when password secret is set)
+        working-directory: ios
+        env:
+          IPA_ZIP_PASSWORD: ${{ secrets.IPA_ZIP_PASSWORD }}
+        run: |
+          set +x
+          APP_PATH="build/Build/Products/Release-iphoneos/MealGlow.app"
+          mkdir -p Payload output
+          cp -r "$APP_PATH" Payload/
+          zip -qr MealGlow-unsigned.ipa Payload
+
+          if [ -n "$IPA_ZIP_PASSWORD" ]; then
+            zip -q -P "$IPA_ZIP_PASSWORD" output/MealGlow-unsigned-protected.zip MealGlow-unsigned.ipa
+            echo "Encrypted artifact created: output/MealGlow-unsigned-protected.zip"
+          else
+            cp MealGlow-unsigned.ipa output/MealGlow-unsigned-dryrun.ipa
+            echo "Dry-run artifact created (placeholder plist only)."
+          fi
+
+      - name: Upload Artifact (1-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: MealGlow-iOS-Build
+          path: ios/output/*
+          retention-days: 1

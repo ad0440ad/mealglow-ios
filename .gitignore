@@ -1,0 +1,11 @@
+.env
+.env.*
+GoogleService-Info.plist
+firebase-applet-config.json
+ios/build/
+ios/output/
+ios/Payload/
+ios/MealGlow.xcodeproj/
+*.ipa
+*.zip
+.DS_Store
